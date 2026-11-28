@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import secrets
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -22,6 +24,22 @@ def mask_key(key: str) -> str:
     if len(key) <= 8:
         return "*" * len(key)
     return f"{key[:4]}...{key[-4:]} (length: {len(key)})"
+
+
+def write_private_key_file(path: Path, key: str) -> None:
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".apikey-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), 0o600)
+            stream.write(key + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def main() -> int:
@@ -53,8 +71,7 @@ def main() -> int:
         entered = f"sk-kingo-{secrets.token_urlsafe(24)}"
         print(f"\n[*] Generated API Key (copy and save this):\n    {entered}\n")
 
-    KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    KEY_FILE.write_text(entered + "\n", encoding="utf-8")
+    write_private_key_file(KEY_FILE, entered)
     print(f"[+] Saved to: {KEY_FILE}")
     return 0
 

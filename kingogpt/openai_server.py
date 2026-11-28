@@ -11,11 +11,13 @@ import argparse
 import asyncio
 import base64
 import hmac
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
+import socket
 import time
 import threading
 import uuid
@@ -24,7 +26,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from anyio import CancelScope
 import httpx
@@ -653,14 +655,14 @@ def create_app(
     @app.get("/")
     @app.get("/health")
     @app.get("/v1/health")
-    async def health() -> dict[str, Any]:
+    async def health(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         primary_model = settings.model_id or settings.default_model
         payload: dict[str, Any] = {
             "status": "ok",
             "model": primary_model,
         }
         active_tid = getattr(provider, "active_chat_thread_id", None)
-        if active_tid is not None:
+        if active_tid is not None and _is_authorized_optional(settings, authorization):
             payload["active_chat_thread_id"] = active_tid
         return payload
 
@@ -703,12 +705,18 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _authorize(settings, authorization)
-        data = await file.read()
-        if len(data) > 50 * 1024 * 1024:
+        data = await file.read(MAX_ATTACHMENT_BYTES + 1)
+        if len(data) > MAX_ATTACHMENT_BYTES:
             raise OpenAIAPIError("File exceeds 50MB limit.", param="file")
         filename = Path(file.filename or "upload.bin").name
         mime = file.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
         file_id = f"file-{uuid.uuid4().hex}"
+        while len(uploaded_file_store) >= MAX_FILE_STORE_ITEMS:
+            oldest_key = next(iter(uploaded_file_store))
+            del uploaded_file_store[oldest_key]
+        while sum(len(v[1]) for v in uploaded_file_store.values()) + len(data) > MAX_FILE_STORE_TOTAL_BYTES and uploaded_file_store:
+            oldest_key = next(iter(uploaded_file_store))
+            del uploaded_file_store[oldest_key]
         uploaded_file_store[file_id] = (filename, data, mime)
         return {
             "id": file_id,
@@ -785,13 +793,19 @@ def _positive_env_int(name: str, default: int) -> int:
     return value
 
 
-def _authorize(settings: ServerSettings, authorization: str | None) -> None:
+def _is_authorized_optional(settings: ServerSettings, authorization: str | None) -> bool:
     if not settings.api_key:
-        return
+        return True
     provided = ""
     if authorization and authorization.lower().startswith("bearer "):
         provided = authorization[7:].strip()
-    if not hmac.compare_digest(provided, settings.api_key):
+    return bool(provided) and hmac.compare_digest(provided, settings.api_key)
+
+
+def _authorize(settings: ServerSettings, authorization: str | None) -> None:
+    if not settings.api_key:
+        return
+    if not _is_authorized_optional(settings, authorization):
         raise OpenAIAPIError(
             "Incorrect API key provided.",
             status_code=401,
@@ -1815,6 +1829,17 @@ def _build_log_config() -> dict[str, Any]:
     return config
 
 
+def _load_runtime_api_key() -> str | None:
+    api_key = (os.getenv("KINGOGPT_SERVER_API_KEY") or "").strip()
+    if not api_key:
+        key_file = Path(os.getenv("KINGOGPT_API_KEY_FILE", "state/api_key.txt"))
+        if key_file.exists():
+            api_key = key_file.read_text(encoding="utf-8").strip()
+            if api_key:
+                os.environ["KINGOGPT_SERVER_API_KEY"] = api_key
+    return api_key or None
+
+
 def main() -> None:
     import uvicorn
 
@@ -1824,16 +1849,18 @@ def main() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    if not (os.getenv("KINGOGPT_SERVER_API_KEY") or "").strip():
-        key_file = Path(os.getenv("KINGOGPT_API_KEY_FILE", "state/api_key.txt"))
-        if key_file.exists():
-            saved = key_file.read_text(encoding="utf-8").strip()
-            if saved:
-                os.environ["KINGOGPT_SERVER_API_KEY"] = saved
+    api_key = _load_runtime_api_key()
+    allow_no_auth = os.getenv("KINGOGPT_ALLOW_NO_AUTH", "").strip().lower() in {"1", "true", "yes"}
+    if not allow_no_auth and (not api_key or api_key == "change-this-secret"):
+        raise SystemExit(
+            "[!] Refusing to start without KINGOGPT_SERVER_API_KEY or state/api_key.txt "
+            "(run set_apikey script first, or set KINGOGPT_ALLOW_NO_AUTH=1 for local testing)."
+        )
 
     uvicorn.run(
-        "kingogpt.openai_server:app",
-        host=os.getenv("KINGOGPT_SERVER_HOST", "0.0.0.0"),
+        create_app,
+        factory=True,
+        host=os.getenv("KINGOGPT_SERVER_HOST", "127.0.0.1"),
         port=int(os.getenv("KINGOGPT_SERVER_PORT", "8000")),
         workers=1,
         log_config=_build_log_config(),

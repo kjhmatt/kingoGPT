@@ -532,6 +532,30 @@ class MultiModelAndSingleSessionTests(unittest.TestCase):
                 self.assertEqual(r_auto.status_code, 200)
                 self.assertEqual(r_auto.json()["output"][0]["content"][0]["text"], "확인 완료")
 
+            # 4) SSRF guard blocks localhost/private attachment URLs
+            for blocked_url in (
+                "http://127.0.0.1:8000/health",
+                "http://localhost:8000/health",
+                "http://169.254.169.254/latest/meta-data/",
+            ):
+                r_ssrf = client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "gpt-6.1-sol",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "check"},
+                                    {"type": "image_url", "image_url": {"url": blocked_url}},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_ssrf.status_code, 400, blocked_url)
+                self.assertIn("not allowed", r_ssrf.json()["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
