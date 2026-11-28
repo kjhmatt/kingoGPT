@@ -957,27 +957,117 @@ def _validate_message(message, param):
         )
 
 
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
+MAX_FILE_STORE_ITEMS = 32
+MAX_FILE_STORE_TOTAL_BYTES = 200 * 1024 * 1024
+
+
+def _validate_public_http_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise OpenAIAPIError("Attachment URL scheme is not allowed.")
+    if parsed.username or parsed.password:
+        raise OpenAIAPIError("Attachment URL credentials are not allowed.")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        raise OpenAIAPIError("Attachment URL host is not allowed.")
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        if (
+            ip_literal.is_private
+            or ip_literal.is_loopback
+            or ip_literal.is_link_local
+            or ip_literal.is_multicast
+            or ip_literal.is_reserved
+            or ip_literal.is_unspecified
+            or not ip_literal.is_global
+        ):
+            raise OpenAIAPIError("Attachment URL target address is not allowed.")
+        return
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OpenAIAPIError("Attachment URL host could not be resolved.") from exc
+    if not addr_infos:
+        raise OpenAIAPIError("Attachment URL host is not allowed.")
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_obj = ipaddress.ip_address(sockaddr[0].split("%")[0])
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+            or not ip_obj.is_global
+        ):
+            raise OpenAIAPIError("Attachment URL target address is not allowed.")
+
+
+def _fetch_bounded_public_url(url: str, default_mime: str) -> tuple[bytes, str]:
+    _validate_public_http_url(url)
+    try:
+        with requests.get(url, timeout=(5, 25), stream=True, allow_redirects=False) as resp:
+            if 300 <= resp.status_code < 400:
+                raise OpenAIAPIError("Attachment URL redirects are not allowed.")
+            resp.raise_for_status()
+            content_length = resp.headers.get("Content-Length")
+            if content_length and content_length.isdigit() and int(content_length) > MAX_ATTACHMENT_BYTES:
+                raise OpenAIAPIError("Attachment exceeds 50MB limit.")
+            mime = (resp.headers.get("Content-Type") or default_mime).split(";")[0].strip() or default_mime
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_ATTACHMENT_BYTES:
+                    raise OpenAIAPIError("Attachment exceeds 50MB limit.")
+                chunks.append(chunk)
+            return b"".join(chunks), mime
+    except OpenAIAPIError:
+        raise
+    except requests.RequestException as exc:
+        raise OpenAIAPIError(f"Failed to fetch attachment URL: {exc}") from exc
+
+
 def _decode_data_url_or_base64(raw_value: str, default_name: str, default_mime: str) -> tuple[str, bytes, str]:
     val = raw_value.strip()
     if val.startswith("data:"):
         header, _, encoded = val.partition(",")
         mime = header[5:].split(";")[0].strip() or default_mime
         if ";base64" in header.lower():
-            data = base64.b64decode(encoded)
+            try:
+                data = base64.b64decode(encoded)
+            except ValueError as exc:
+                raise OpenAIAPIError("Invalid base64 data URL payload.") from exc
         else:
             data = unquote(encoded).encode("utf-8")
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise OpenAIAPIError("Attachment exceeds 50MB limit.")
         ext = mimetypes.guess_extension(mime) or Path(default_name).suffix or ".bin"
         name = default_name if Path(default_name).suffix else f"{default_name}{ext}"
         return name, data, mime
     if val.startswith(("http://", "https://")):
-        resp = requests.get(val, timeout=30)
-        resp.raise_for_status()
-        mime = (resp.headers.get("Content-Type") or default_mime).split(";")[0].strip()
+        data, mime = _fetch_bounded_public_url(val, default_mime)
         ext = mimetypes.guess_extension(mime) or Path(default_name).suffix or ".bin"
-        url_name = Path(val.split("?")[0]).name
+        url_name = Path(urlparse(val).path).name
         name = url_name if "." in url_name else (default_name if Path(default_name).suffix else f"{default_name}{ext}")
-        return name, resp.content, mime
-    data = base64.b64decode(val)
+        return name, data, mime
+    try:
+        data = base64.b64decode(val)
+    except ValueError as exc:
+        raise OpenAIAPIError("Invalid base64 attachment payload.") from exc
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        raise OpenAIAPIError("Attachment exceeds 50MB limit.")
     return default_name, data, default_mime
 
 
