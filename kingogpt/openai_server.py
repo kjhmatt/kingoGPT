@@ -361,6 +361,9 @@ class KingoGPTProvider:
                     has_existing_thread=(thread_id is not None),
                     previous_instruction=prev_instruction,
                 )
+                retry_idx = prompt.find("\nThe application could not validate the previous decision:")
+                if retry_idx >= 0:
+                    eff_prompt = eff_prompt + prompt[retry_idx:]
             else:
                 eff_prompt, eff_instruction, sys_text = prompt, instruction, instruction
 
@@ -451,6 +454,9 @@ class KingoGPTProvider:
                     has_existing_thread=(thread_id is not None),
                     previous_instruction=prev_instruction,
                 )
+                retry_idx = prompt.find("\nThe application could not validate the previous decision:")
+                if retry_idx >= 0:
+                    eff_prompt = eff_prompt + prompt[retry_idx:]
             else:
                 eff_prompt, eff_instruction, sys_text = prompt, instruction, instruction
 
@@ -1427,8 +1433,9 @@ async def _complete_message(provider, semaphore, settings, prepared):
                 "\nThe application could not validate the previous decision: "
                 + str(exc)
                 + "\nPrevious response (quoted data): "
-                + json.dumps(raw[:8000], ensure_ascii=False)
-                + '\nInclude a corrected JSON decision document, including "tools":[], in your answer. '
+                + json.dumps(raw[:2000], ensure_ascii=False)
+                + '\nWrap a single corrected JSON decision document in <decision>{"tools":[],"operation":...}</decision> '
+                '(starting with <decision> avoids upstream JSON parser truncation on large payloads). '
                 "No operation has been executed by this request."
             )
 

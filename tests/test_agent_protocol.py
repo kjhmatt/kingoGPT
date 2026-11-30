@@ -62,6 +62,18 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(call["function"]["name"], "lookup")
         self.assertEqual(json.loads(call["function"]["arguments"]), {"record": {"id": 19}})
 
+    def test_qdf_two_pass_decision_extracts_final_complete_pass(self):
+        pass1 = '{"tools":[],"operation":"op_1","parameters":{"record":{"id":10,"note":"<!-- tools: none, QDF: 3 -->"}}}'
+        pass2 = '{"tools":[],"operation":"op_1","parameters":{"record":{"id":19}}}'
+        for raw in (
+            pass1 + pass2,
+            '{"tools":[],"operation":"op_1","parameters":{"record":{"id":10}}}\n<!-- tools: none, QDF: 2 -->' + pass2,
+        ):
+            with self.subTest(raw=raw):
+                call = parse_decision(raw, [TOOL])["tool_calls"][0]
+                self.assertEqual(call["function"]["name"], "lookup")
+                self.assertEqual(json.loads(call["function"]["arguments"]), {"record": {"id": 19}})
+
     def test_prose_examples_are_not_executed(self):
         for raw in [
             'You could try {"operation":"op_1","parameters":{"record":{"id":19}}}',

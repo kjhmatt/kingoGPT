@@ -169,6 +169,34 @@ def _reject_non_json_number(value):
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
+def _extract_qdf_decision_objects(raw: str) -> list[dict]:
+    """Extract valid decision dicts when KingoGPT's 2-pass QDF stream emits two objects."""
+    cleaned = re.sub(
+        r"[ \t\r\n]*<!--\s*tools\s*:[\s\S]*?-->[ \t\r\n]*",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
+    decoder = json.JSONDecoder(parse_constant=_reject_non_json_number)
+    pos = 0
+    objs: list[dict] = []
+    while pos < len(cleaned):
+        while pos < len(cleaned) and cleaned[pos].isspace():
+            pos += 1
+        if pos >= len(cleaned):
+            break
+        try:
+            obj, next_pos = decoder.raw_decode(cleaned, pos)
+        except ValueError:
+            break
+        if isinstance(obj, dict) and (
+            "operation" in obj or "type" in obj or "tool_calls" in obj
+        ):
+            objs.append(obj)
+        pos = next_pos
+    return objs
+
+
 def _decode_document(raw: str) -> dict:
     # KingoGPT sometimes prepends an empty or comment-only (e.g. `# no`) built-in
     # Python block before the JSON decision; non-comment code/prose still fails closed.
@@ -176,6 +204,7 @@ def _decode_document(raw: str) -> dict:
         r'\A(?:```[A-Za-z0-9_+-]*[ \t]*\r?\n(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*[ \t]*```[ \t]*(?:\r?\n|$)[ \t\r\n]*)+',
         '', raw,
     )
+    has_upstream_tools_marker = bool(re.search(r"<!--\s*tools\s*:", raw, flags=re.IGNORECASE))
     # Parse the outer document first: literal tags in file content are data.
     try:
         obj = json.loads(raw, parse_constant=_reject_non_json_number)
@@ -183,12 +212,19 @@ def _decode_document(raw: str) -> dict:
         sections = re.findall(r"^```(?:json)?\s*\n(.*?)\n```\s*$", raw, re.MULTILINE | re.DOTALL)
         if not sections:
             sections = re.findall(r"<decision>\s*([\s\S]*?)\s*</decision>", raw)
-        if len(sections) != 1:
+        if len(sections) == 1:
+            try:
+                obj = json.loads(sections[0], parse_constant=_reject_non_json_number)
+            except ValueError as exc:
+                raise ToolProtocolError("Expected a valid JSON decision document.") from exc
+        elif has_upstream_tools_marker:
+            qdf_objs = _extract_qdf_decision_objects(raw)
+            if not qdf_objs:
+                raise ToolProtocolError("Expected exactly one JSON decision document.")
+            # In KingoGPT's 2-pass QDF workflow, the last complete object is the final pass.
+            obj = qdf_objs[-1]
+        else:
             raise ToolProtocolError("Expected exactly one JSON decision document.")
-        try:
-            obj = json.loads(sections[0], parse_constant=_reject_non_json_number)
-        except ValueError as exc:
-            raise ToolProtocolError("Expected a valid JSON decision document.") from exc
     if isinstance(obj, str) and obj.lower().startswith(('failed to execute', 'failed to parse stringified json')):
         raise ToolProtocolError('Upstream workflow failed before producing a decision.')
     if not isinstance(obj, dict):
